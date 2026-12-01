@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import LoyaltyDashboard from './LoyaltyDashboard.jsx';
 import { BarChart3, Droplets, Fuel, LogOut, ReceiptText, ShoppingCart, WalletCards } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import './styles.css';
@@ -10,6 +11,19 @@ function App(){
   const [view,setView]=useState('attendant'),[shift,setShift]=useState(null),[code,setCode]=useState(''),[result,setResult]=useState(null),[products,setProducts]=useState([]),[walk,setWalk]=useState({product_id:'',litres:'',payment_method:'cash'}),[weekly,setWeekly]=useState([]),[byProduct,setByProduct]=useState([]); 
   const refresh=()=>{api('/api/products').then(setProducts);api('/api/reports/weekly',{headers:{'x-role':'manager'}}).then(setWeekly).catch(()=>{});api('/api/reports/by-product',{headers:{'x-role':'manager'}}).then(setByProduct).catch(()=>{})};
   useEffect(refresh,[]);
+  useEffect(()=>{
+    const nav=document.querySelector('aside nav');
+    if(!nav||nav.querySelector('[data-loyalty-link]'))return;
+    const link=document.createElement('a');
+    link.href='/loyalty.html';
+    link.dataset.loyaltyLink='true';
+    link.className='nav-link';
+    link.style.cssText='display:block;padding:13px 12px;border-radius:8px;color:#bed0c4;text-decoration:none;font-size:14px';
+    link.textContent='Rewards wallet';
+    nav.append(link);
+    return()=>link.remove();
+  },[]);
+  if(window.location.pathname==='/loyalty.html')return <LoyaltyDashboard api={api}/>;
   const start=async()=>{try{setResult(null);setShift(await api('/api/shifts/start',{method:'POST',body:JSON.stringify({opening_cash:500})}))}catch(e){setResult({ok:false,text:e.message})}};
   const end=async()=>{try{const s=await api('/api/shifts/end',{method:'POST',body:JSON.stringify({closing_cash:500})});setShift(null);setResult({ok:true,text:`Shift ended — closing cash GHS ${s.closing_cash}`})}catch(e){setResult({ok:false,text:e.message})}};
   const redeem=async()=>{try{await api('/api/vouchers/redeem',{method:'POST',body:JSON.stringify({code})});setResult({ok:true,text:'Voucher redeemed successfully'});setCode('')}catch(e){setResult({ok:false,text:e.message})}};
