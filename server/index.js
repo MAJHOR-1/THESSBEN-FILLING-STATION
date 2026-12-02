@@ -5,19 +5,22 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
+import { randomInt, randomUUID } from 'node:crypto';
 import { loyaltyRules } from './config/loyaltyRules.js';
 import { notifySms } from './notificationService.js';
+import { FakePaymentGateway, PaystackPaymentGateway } from './paymentGateway.js';
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ verify: (req, res, buffer) => { req.rawBody = buffer; } }));
 
 const db = new DatabaseSync(process.env.DB_PATH || 'station.db');
 db.exec('PRAGMA foreign_keys = ON');
 db.exec(`
 CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY, attendant_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, opening_cash REAL DEFAULT 0, closing_cash REAL);
 CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price_per_litre REAL NOT NULL, stock_litres REAL DEFAULT 0, low_stock_threshold REAL DEFAULT 100, low_stock INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, customer_id TEXT, customer_phone TEXT, product_id INTEGER, litres REAL NOT NULL, amount REAL NOT NULL, status TEXT DEFAULT 'pending', voucher_code TEXT UNIQUE, paid_at TEXT, redeemed_at TEXT, expires_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, customer_id TEXT, customer_phone TEXT, customer_email TEXT, product_id INTEGER, litres REAL NOT NULL, unit_price REAL, total_amount REAL, amount REAL NOT NULL, status TEXT DEFAULT 'pending', voucher_code TEXT UNIQUE, paid_at TEXT, redeemed_at TEXT, expires_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL, provider_reference TEXT NOT NULL UNIQUE, amount REAL NOT NULL, status TEXT NOT NULL, raw_payload TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(order_id) REFERENCES orders(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS sales (id INTEGER PRIMARY KEY, shift_id INTEGER, order_id INTEGER, product_id INTEGER NOT NULL, litres REAL NOT NULL, amount REAL NOT NULL, payment_method TEXT CHECK(payment_method IN ('voucher','cash','momo')), created_at TEXT DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(shift_id) REFERENCES shifts(id), FOREIGN KEY(order_id) REFERENCES orders(id), FOREIGN KEY(product_id) REFERENCES products(id));
 CREATE TABLE IF NOT EXISTS loyalty_accounts (user_id TEXT PRIMARY KEY, points_balance INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS loyalty_transactions (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, points INTEGER NOT NULL, reason TEXT NOT NULL, order_id INTEGER, created_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES loyalty_accounts(user_id));
@@ -25,11 +28,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS loyalty_order_award ON loyalty_transactions(or
 CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, type TEXT NOT NULL, message TEXT NOT NULL, channel TEXT NOT NULL, status TEXT NOT NULL, provider_response TEXT, created_at TEXT NOT NULL);
 `);
 
-for (const [table, column] of [['products', 'low_stock_threshold REAL DEFAULT 100'], ['products', 'low_stock INTEGER DEFAULT 0'], ['orders', 'customer_phone TEXT']]) {
+for (const [table, column] of [
+  ['products', 'low_stock_threshold REAL DEFAULT 100'],
+  ['products', 'low_stock INTEGER DEFAULT 0'],
+  ['orders', 'customer_phone TEXT'],
+  ['orders', 'customer_email TEXT'],
+  ['orders', 'unit_price REAL'],
+  ['orders', 'total_amount REAL']
+]) {
   try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`); } catch (error) {
     if (!error.message.includes('duplicate column name')) throw error;
   }
 }
+db.exec('UPDATE orders SET total_amount = amount WHERE total_amount IS NULL');
+db.exec('UPDATE orders SET unit_price = amount / litres WHERE unit_price IS NULL AND litres > 0');
+
+let paymentGateway = process.env.PAYSTACK_SECRET_KEY
+  ? new PaystackPaymentGateway()
+  : new FakePaymentGateway();
+export const setPaymentGateway = gateway => { paymentGateway = gateway; };
 
 const count = db.prepare('SELECT COUNT(*) AS n FROM products').get().n;
 if (!count) db.prepare('INSERT INTO products (name, price_per_litre, stock_litres) VALUES (?, ?, ?)').run('Premium Petrol', 15.5, 5000);
@@ -173,9 +190,12 @@ app.post('/api/vouchers/redeem', requireRole('attendant'), (req, res) => {
   if (!shift) return res.status(409).json({ error: 'Start a shift before redeeming vouchers' });
   const voucher = db.prepare('SELECT * FROM orders WHERE voucher_code = ?').get(req.body.code);
   if (!voucher) return res.status(404).json({ error: 'Voucher not found' });
+  if (voucher.redeemed_at || voucher.status === 'redeemed') return res.status(409).json({ error: 'Voucher already redeemed' });
+  if (voucher.status === 'expired' || (voucher.expires_at && new Date(voucher.expires_at) < new Date())) {
+    db.prepare("UPDATE orders SET status = 'expired' WHERE id = ?").run(voucher.id);
+    return res.status(410).json({ error: 'Voucher has expired' });
+  }
   if (voucher.status !== 'paid') return res.status(409).json({ error: 'Voucher is not paid' });
-  if (voucher.redeemed_at) return res.status(409).json({ error: 'Voucher already redeemed' });
-  if (voucher.expires_at && new Date(voucher.expires_at) < new Date()) return res.status(410).json({ error: 'Voucher has expired' });
   try {
     stockService.reduce(voucher.product_id, voucher.litres);
     db.prepare('UPDATE orders SET status = ?, redeemed_at = ? WHERE id = ?').run('redeemed', new Date().toISOString(), voucher.id);
@@ -199,24 +219,174 @@ app.post('/api/sales/walk-in', requireRole('attendant'), (req, res) => {
   } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
 
-// Seed endpoints let the full flow and demo be exercised without Member 1/2 servers.
+const voucherCharacters = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+function generateVoucherCode() {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const code = Array.from({ length: 6 }, () => voucherCharacters[randomInt(voucherCharacters.length)]).join('');
+    if (!db.prepare('SELECT 1 FROM orders WHERE voucher_code = ?').get(code)) return code;
+  }
+  throw new Error('Could not generate a unique voucher code');
+}
+
+function settlePayment(reference, verification, rawPayload) {
+  const payment = db.prepare('SELECT * FROM payments WHERE provider_reference = ?').get(reference);
+  if (!payment) throw Object.assign(new Error('Payment not found'), { status: 404 });
+  if (verification.reference !== reference) throw Object.assign(new Error('Payment reference does not match'), { status: 400 });
+  if (!verification.success) return { success: false, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(payment.order_id) };
+  if (Number.isFinite(verification.amount) && Math.round(payment.amount * 100) !== verification.amount) {
+    throw Object.assign(new Error('Payment amount does not match the order'), { status: 400 });
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const currentPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(payment.id);
+    const currentOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(payment.order_id);
+    if (!currentPayment || !currentOrder) throw new Error('Payment or order no longer exists');
+    const alreadyProcessed = currentPayment.status === 'success' || currentOrder.status === 'paid' || currentOrder.status === 'redeemed';
+    db.prepare('UPDATE payments SET status = ?, raw_payload = ? WHERE id = ?').run('success', JSON.stringify(rawPayload), payment.id);
+    if (!alreadyProcessed) {
+      const voucherCode = currentOrder.voucher_code || generateVoucherCode();
+      db.prepare("UPDATE orders SET status = 'paid', voucher_code = ?, paid_at = ? WHERE id = ? AND status = 'pending'")
+        .run(voucherCode, new Date().toISOString(), currentOrder.id);
+    }
+    db.exec('COMMIT');
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(payment.order_id);
+    if (!alreadyProcessed && order.status === 'paid') void publishEvent('order.paid', order).catch(console.error);
+    return { success: true, order, already_processed: alreadyProcessed };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function getPaymentReturnUrl(req) {
+  if (process.env.PAYMENT_CALLBACK_URL) return process.env.PAYMENT_CALLBACK_URL;
+  const origin = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+  return `${origin}/?payment=return`;
+}
+
 app.post('/api/orders', (req, res) => {
-  const product = db.prepare('SELECT * FROM products WHERE id = ?').get(req.body.product_id);
+  const productId = Number(req.body.product_id);
+  const litres = Number(req.body.litres);
+  if (!Number.isInteger(productId) || !Number.isFinite(litres) || litres <= 0) {
+    return res.status(400).json({ error: 'A valid product and positive litres amount are required' });
+  }
+  const product = db.prepare('SELECT * FROM products WHERE id = ?').get(productId);
   if (!product) return res.status(404).json({ error: 'Product not found' });
-  const litres = Number(req.body.litres), code = req.body.voucher_code || `VOU-${Date.now()}`;
-  const result = db.prepare('INSERT INTO orders (customer_id, customer_phone, product_id, litres, amount, voucher_code, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(req.body.customer_id || 'customer', req.body.customer_phone || null, product.id, litres, litres * product.price_per_litre, code, req.body.expires_at || new Date(Date.now() + 86400000).toISOString());
+  if (paymentGateway instanceof PaystackPaymentGateway && !req.body.customer_email) {
+    return res.status(400).json({ error: 'An email address is required for Paystack checkout' });
+  }
+  const totalAmount = litres * product.price_per_litre;
+  const customerId = req.body.customer_id || req.headers['x-user-id'] || 'customer';
+  const result = db.prepare(`
+    INSERT INTO orders (customer_id, customer_phone, customer_email, product_id, litres, unit_price, total_amount, amount, voucher_code, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    customerId,
+    req.body.customer_phone || null,
+    req.body.customer_email || null,
+    product.id,
+    litres,
+    product.price_per_litre,
+    totalAmount,
+    totalAmount,
+    req.body.voucher_code || null,
+    req.body.expires_at || new Date(Date.now() + 86400000).toISOString()
+  );
   res.status(201).json(db.prepare('SELECT * FROM orders WHERE id = ?').get(result.lastInsertRowid));
 });
-app.post('/api/orders/:id/pay', (req, res) => {
+
+app.get('/api/orders/mine', (req, res) => {
+  const customerId = req.headers['x-user-id'] || req.query.user_id || 'customer';
+  const orders = db.prepare(`
+    SELECT o.*, p.name AS product_name,
+      (SELECT status FROM payments WHERE order_id = o.id ORDER BY id DESC LIMIT 1) AS payment_status,
+      (SELECT provider_reference FROM payments WHERE order_id = o.id ORDER BY id DESC LIMIT 1) AS provider_reference
+    FROM orders o LEFT JOIN products p ON p.id = o.product_id
+    WHERE o.customer_id = ? ORDER BY o.created_at DESC, o.id DESC
+  `).all(customerId);
+  res.json(orders);
+});
+
+app.post('/api/orders/:id/pay', async (req, res) => {
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
-  if (order.status !== 'paid') {
-    db.prepare("UPDATE orders SET status = 'paid', paid_at = ? WHERE id = ?").run(new Date().toISOString(), order.id);
-    const paidOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
-    void publishEvent('order.paid', paidOrder).catch(console.error);
-    return res.json(paidOrder);
+  if (order.status !== 'pending') return res.json(order);
+  if (paymentGateway instanceof PaystackPaymentGateway && !order.customer_email) {
+    return res.status(400).json({ error: 'An email address is required for Paystack checkout' });
   }
-  res.json(order);
+  const existingPayment = db.prepare("SELECT * FROM payments WHERE order_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1").get(order.id);
+  if (existingPayment) {
+    let raw = {};
+    try { raw = JSON.parse(existingPayment.raw_payload || '{}'); } catch (error) { return res.status(500).json({ error: 'Stored payment data is invalid' }); }
+    return res.json({ ...order, payment_status: existingPayment.status, provider_reference: existingPayment.provider_reference, authorization_url: raw.authorization_url || null });
+  }
+
+  const reference = `order-${order.id}-${randomUUID()}`;
+  try {
+    const initialized = await paymentGateway.initializeTransaction({
+      email: order.customer_email || `${order.customer_id || 'customer'}@example.com`,
+      amount: order.total_amount ?? order.amount,
+      reference,
+      callback_url: getPaymentReturnUrl(req),
+      metadata: { order_id: order.id, customer_id: order.customer_id }
+    });
+    const providerReference = initialized.reference || reference;
+    db.prepare('INSERT INTO payments (order_id, provider_reference, amount, status, raw_payload) VALUES (?, ?, ?, ?, ?)')
+      .run(order.id, providerReference, order.total_amount ?? order.amount, 'pending', JSON.stringify({ ...initialized.raw_payload, authorization_url: initialized.authorization_url }));
+
+    if (initialized.status === 'success') {
+      const verification = await paymentGateway.verifyTransaction(providerReference);
+      const result = settlePayment(providerReference, verification, verification.raw_payload);
+      return res.json(result.order);
+    }
+    return res.json({
+      ...order,
+      payment_status: 'pending',
+      provider_reference: providerReference,
+      authorization_url: initialized.authorization_url || null
+    });
+  } catch (error) {
+    console.error('Payment initialization failed:', error);
+    return res.status(502).json({ error: 'Could not initialize payment' });
+  }
+});
+
+async function verifyAndSettle(reference) {
+  const payment = db.prepare('SELECT * FROM payments WHERE provider_reference = ?').get(reference);
+  if (!payment) throw Object.assign(new Error('Payment not found'), { status: 404 });
+  const verification = await paymentGateway.verifyTransaction(reference);
+  return settlePayment(reference, verification, verification.raw_payload);
+}
+
+app.get('/api/payments/verify', async (req, res) => {
+  if (typeof req.query.reference !== 'string' || !req.query.reference) return res.status(400).json({ error: 'Payment reference is required' });
+  try {
+    const result = await verifyAndSettle(req.query.reference);
+    if (!result.success) return res.status(409).json({ error: 'Payment has not completed', order: result.order });
+    res.json(result.order);
+  } catch (error) {
+    console.error('Payment verification failed:', error);
+    res.status(error.status || 502).json({ error: error.status ? error.message : 'Could not verify payment' });
+  }
+});
+
+app.post('/api/payments/webhook', async (req, res) => {
+  const signature = req.get('x-paystack-signature') || '';
+  if (!paymentGateway.verifyWebhookSignature(req.rawBody, signature)) {
+    return res.status(401).json({ error: 'Invalid payment signature' });
+  }
+  if (req.body.event !== 'charge.success') return res.json({ received: true });
+  const reference = req.body.data && req.body.data.reference;
+  if (typeof reference !== 'string' || !reference) return res.status(400).json({ error: 'Payment reference is missing' });
+  try {
+    const result = await verifyAndSettle(reference);
+    if (!result.success) return res.status(409).json({ error: 'Payment has not completed' });
+    res.json({ received: true, already_processed: result.already_processed });
+  } catch (error) {
+    console.error('Payment webhook processing failed:', error);
+    res.status(error.status || 502).json({ error: error.status ? error.message : 'Could not process payment webhook' });
+  }
 });
 
 const reportQuery = (where = '', params = []) => db.prepare(`SELECT SUM(s.litres) AS litres, SUM(s.amount) AS revenue, COUNT(*) AS transactions, p.name AS product FROM sales s LEFT JOIN products p ON p.id=s.product_id ${where} GROUP BY s.product_id`).all(...params);
