@@ -9,6 +9,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { loyaltyRules } from './config/loyaltyRules.js';
 import { notifySms } from './notificationService.js';
 import { FakePaymentGateway, PaystackPaymentGateway } from './paymentGateway.js';
+import { requireAuth, requireRole as jwtRequireRole, hashPassword, verifyPassword, signToken, ROLES } from './auth.js';
 
 const app = express();
 app.use(cors());
@@ -17,6 +18,7 @@ app.use(express.json({ verify: (req, res, buffer) => { req.rawBody = buffer; } }
 const db = new DatabaseSync(process.env.DB_PATH || 'station.db');
 db.exec('PRAGMA foreign_keys = ON');
 db.exec(`
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, full_name TEXT NOT NULL, phone TEXT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('manager','attendant','customer')), created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY, attendant_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, opening_cash REAL DEFAULT 0, closing_cash REAL);
 CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price_per_litre REAL NOT NULL, stock_litres REAL DEFAULT 0, low_stock_threshold REAL DEFAULT 100, low_stock INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, customer_id TEXT, customer_phone TEXT, customer_email TEXT, product_id INTEGER, litres REAL NOT NULL, unit_price REAL, total_amount REAL, amount REAL NOT NULL, status TEXT DEFAULT 'pending', voucher_code TEXT UNIQUE, paid_at TEXT, redeemed_at TEXT, expires_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -52,10 +54,15 @@ const count = db.prepare('SELECT COUNT(*) AS n FROM products').get().n;
 if (!count) db.prepare('INSERT INTO products (name, price_per_litre, stock_litres) VALUES (?, ?, ?)').run('Premium Petrol', 15.5, 5000);
 
 const requireRole = role => (req, res, next) => {
-  const roles = (req.headers['x-role'] || '').split(',').map(x => x.trim());
-  if (!roles.includes(role) && role !== 'attendant') return res.status(403).json({ error: 'Forbidden' });
+  if (req.headers.authorization?.startsWith('Bearer ')) {
+    return requireAuth(req, res, () => jwtRequireRole(role)(req, res, next));
+  }
+  const roles = (req.headers['x-role'] || '').split(',').map(x => x.trim()).filter(Boolean);
+  if (!roles.includes(role)) return res.status(403).json({ error: 'Forbidden' });
+  req.user = { role, id: req.headers['x-user-id'] };
   next();
 };
+
 const activeShift = attendantId => db.prepare('SELECT * FROM shifts WHERE attendant_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1').get(attendantId);
 
 export const domainEvents = new EventEmitter();
@@ -394,10 +401,6 @@ app.get('/api/reports/daily', requireRole('manager'), (req, res) => {
   const date = req.query.date || new Date().toISOString().slice(0,10);
   res.json(db.prepare("SELECT SUM(litres) litres, SUM(amount) revenue, COUNT(*) transactions FROM sales WHERE date(created_at)=date(?)").get(date));
 });
-app.get('/api/reports/weekly', requireRole('manager'), (req, res) => {
-  const data = db.prepare("SELECT date(created_at) date, SUM(litres) litres, SUM(amount) revenue, COUNT(*) transactions FROM sales WHERE created_at >= datetime('now','-7 days') GROUP BY date(created_at) ORDER BY date").all();
-  res.json(data);
-});
 app.get('/api/reports/by-product', requireRole('manager'), (req, res) => res.json(reportQuery()));
 app.get('/api/reports/export.csv', requireRole('manager'), (req, res) => {
   const rows = db.prepare('SELECT s.id, s.created_at, p.name product, s.litres, s.amount, s.payment_method FROM sales s JOIN products p ON p.id=s.product_id ORDER BY s.created_at').all();
@@ -406,9 +409,49 @@ app.get('/api/reports/export.csv', requireRole('manager'), (req, res) => {
 });
 
 app.get('/api/products', (req, res) => res.json(db.prepare('SELECT * FROM products').all()));
+
+app.post('/api/auth/register', async (req, res) => {
+  const { full_name, phone, email, password, role = 'customer' } = req.body;
+  if (!full_name || !email || !password) return res.status(400).json({ error: 'full_name, email and password are required' });
+  if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
+  if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Valid email is required' });
+  if (!ROLES.includes(role)) return res.status(400).json({ error: 'Invalid role' });
+  try {
+    const id = crypto.randomUUID();
+    const password_hash = await hashPassword(password);
+    db.prepare('INSERT INTO users (id, full_name, phone, email, password_hash, role) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, full_name.trim(), phone?.trim() || null, email.trim().toLowerCase(), password_hash, role);
+    const user = db.prepare('SELECT id, full_name, phone, email, role, created_at FROM users WHERE id = ?').get(id);
+    res.status(201).json({ token: signToken(user), user });
+  } catch (error) {
+    if (error.message?.includes('UNIQUE constraint failed')) return res.status(409).json({ error: 'Email or phone already registered' });
+    res.status(500).json({ error: 'Registration failed' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase());
+  if (!user || !(await verifyPassword(password, user.password_hash))) return res.status(401).json({ error: 'Invalid email or password' });
+  const publicUser = { id: user.id, full_name: user.full_name, phone: user.phone, email: user.email, role: user.role, created_at: user.created_at };
+  res.json({ token: signToken(publicUser), user: publicUser });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  const user = db.prepare('SELECT id, full_name, phone, email, role, created_at FROM users WHERE id = ?').get(req.user.sub);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  res.json(user);
+});
+
 app.use(express.static(path.join(process.cwd(), 'dist')));
-app.use((req, res, next) => { if (req.path.startsWith('/api')) return next(); res.sendFile(path.join(process.cwd(), 'dist', 'index.html')); });
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api')) return res.status(404).json({ error: 'API route not found' });
+  res.sendFile(path.join(process.cwd(), 'dist', 'index.html'));
+});
 
 export { app, db };
 const entryFile = fileURLToPath(import.meta.url);
-if (path.resolve(process.argv[1] || '') === path.resolve(entryFile)) app.listen(process.env.PORT || 3001, () => console.log('Server running on http://localhost:3001'));
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(entryFile)) {
+  app.listen(process.env.PORT || 3001, () => console.log(`Server running on http://localhost:${process.env.PORT || 3001}`));
+}
