@@ -7,7 +7,7 @@
     "build": "vite build",
     "start": "node server/index.js",
     "test": "node --test tests/*.test.js",
-    "lint": "node --check server/*.js && node --check src/*.jsx",
+    "lint": "node --check server/index.js && node --check server/auth.js && node --check server/paymentGateway.js && node --check server/notificationService.js && node --check server/smsGateway.js && node --check server/migrate.js && node --check server/seed.js && npm run build",
     "db:migrate": "node server/migrate.js",
     "db:seed": "node server/seed.js"
   },
