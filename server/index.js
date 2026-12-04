@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { randomInt, randomUUID } from 'node:crypto';
+import jwt from 'jsonwebtoken';
 import { loyaltyRules } from './config/loyaltyRules.js';
 import { notifySms } from './notificationService.js';
 import { FakePaymentGateway, PaystackPaymentGateway } from './paymentGateway.js';
@@ -63,6 +64,19 @@ const requireRole = role => (req, res, next) => {
   next();
 };
 
+const resolveRequestUserId = (req, explicitId, fallback = 'customer-1') => {
+  const header = req.headers.authorization;
+  if (header?.startsWith('Bearer ')) {
+    try {
+      const payload = jwt.verify(header.slice(7), process.env.JWT_SECRET || 'development-secret');
+      if (payload?.sub) return String(payload.sub);
+    } catch { /* ignore invalid optional token and fall back */ }
+  }
+  return explicitId || req.headers['x-user-id'] || fallback;
+};
+
+const resolveAttendantId = req => req.user?.sub || req.user?.id || req.headers['x-user-id'] || 'attendant-1';
+
 const activeShift = attendantId => db.prepare('SELECT * FROM shifts WHERE attendant_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1').get(attendantId);
 
 export const domainEvents = new EventEmitter();
@@ -118,15 +132,19 @@ async function publishEvent(eventName, payload) {
   await Promise.all(domainEvents.listeners(eventName).map(listener => listener(payload)));
 }
 
+app.get('/api/shifts/current', requireRole('attendant'), (req, res) => {
+  res.json(activeShift(resolveAttendantId(req)) || null);
+});
+
 app.post('/api/shifts/start', requireRole('attendant'), (req, res) => {
-  const attendantId = req.headers['x-user-id'] || 'attendant-1';
+  const attendantId = resolveAttendantId(req);
   if (activeShift(attendantId)) return res.status(409).json({ error: 'Shift already active' });
-  const result = db.prepare('INSERT INTO shifts (attendant_id, started_at, opening_cash) VALUES (?, ?, ?)').run(attendantId, new Date().toISOString(), Number(req.body.opening_cash || 0));
+  const result = db.prepare('INSERT INTO shifts (attendant_id, started_at, opening_cash) VALUES (?, ?, ?)').run(attendantId, new Date().toISOString(), Number(req.body?.opening_cash || 0));
   res.status(201).json(db.prepare('SELECT * FROM shifts WHERE id = ?').get(result.lastInsertRowid));
 });
 
 app.get('/api/loyalty/me', (req, res) => {
-  const userId = req.headers['x-user-id'] || req.query.user_id || 'customer-1';
+  const userId = resolveRequestUserId(req, req.query.user_id, 'customer-1');
   const account = db.prepare('SELECT user_id, points_balance FROM loyalty_accounts WHERE user_id = ?').get(userId) || { user_id: userId, points_balance: 0 };
   const transactions = db.prepare('SELECT id, points, reason, order_id, created_at FROM loyalty_transactions WHERE user_id = ? ORDER BY created_at DESC, id DESC').all(userId);
   const notifications = db.prepare('SELECT id, type, message, channel, status, provider_response, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50').all(userId);
@@ -134,12 +152,12 @@ app.get('/api/loyalty/me', (req, res) => {
 });
 
 app.get('/api/notifications/me', (req, res) => {
-  const userId = req.headers['x-user-id'] || req.query.user_id || 'customer-1';
+  const userId = resolveRequestUserId(req, req.query.user_id, 'customer-1');
   res.json(db.prepare('SELECT id, type, message, channel, status, provider_response, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50').all(userId));
 });
 
 app.post('/api/loyalty/redeem', (req, res) => {
-  const userId = req.headers['x-user-id'] || req.body.user_id || 'customer-1';
+  const userId = resolveRequestUserId(req, req.body?.user_id, 'customer-1');
   const { thresholdPoints, discountGhs } = loyaltyRules.redemption;
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -174,10 +192,10 @@ app.post('/api/stock/low-stock', (req, res) => {
   res.json({ success: true, low_stock: true });
 });
 app.post('/api/shifts/end', requireRole('attendant'), (req, res) => {
-  const attendantId = req.headers['x-user-id'] || 'attendant-1';
+  const attendantId = resolveAttendantId(req);
   const shift = activeShift(attendantId);
   if (!shift) return res.status(404).json({ error: 'No active shift' });
-  db.prepare('UPDATE shifts SET ended_at = ?, closing_cash = ? WHERE id = ?').run(new Date().toISOString(), Number(req.body.closing_cash || 0), shift.id);
+  db.prepare('UPDATE shifts SET ended_at = ?, closing_cash = ? WHERE id = ?').run(new Date().toISOString(), Number(req.body?.closing_cash || 0), shift.id);
   res.json(db.prepare('SELECT * FROM shifts WHERE id = ?').get(shift.id));
 });
 
@@ -192,7 +210,7 @@ const stockService = {
 };
 
 app.post('/api/vouchers/redeem', requireRole('attendant'), (req, res) => {
-  const attendantId = req.headers['x-user-id'] || 'attendant-1';
+  const attendantId = resolveAttendantId(req);
   const shift = activeShift(attendantId);
   if (!shift) return res.status(409).json({ error: 'Start a shift before redeeming vouchers' });
   const voucher = db.prepare('SELECT * FROM orders WHERE voucher_code = ?').get(req.body.code);
@@ -212,7 +230,7 @@ app.post('/api/vouchers/redeem', requireRole('attendant'), (req, res) => {
 });
 
 app.post('/api/sales/walk-in', requireRole('attendant'), (req, res) => {
-  const attendantId = req.headers['x-user-id'] || 'attendant-1';
+  const attendantId = resolveAttendantId(req);
   const shift = activeShift(attendantId);
   if (!shift) return res.status(409).json({ error: 'Start a shift before recording sales' });
   const litres = Number(req.body.litres), productId = Number(req.body.product_id), paymentMethod = req.body.payment_method;
@@ -284,7 +302,7 @@ app.post('/api/orders', (req, res) => {
     return res.status(400).json({ error: 'An email address is required for Paystack checkout' });
   }
   const totalAmount = litres * product.price_per_litre;
-  const customerId = req.body.customer_id || req.headers['x-user-id'] || 'customer';
+  const customerId = resolveRequestUserId(req, req.body.customer_id, 'customer');
   const result = db.prepare(`
     INSERT INTO orders (customer_id, customer_phone, customer_email, product_id, litres, unit_price, total_amount, amount, voucher_code, expires_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -304,7 +322,7 @@ app.post('/api/orders', (req, res) => {
 });
 
 app.get('/api/orders/mine', (req, res) => {
-  const customerId = req.headers['x-user-id'] || req.query.user_id || 'customer';
+  const customerId = resolveRequestUserId(req, req.query.user_id, 'customer');
   const orders = db.prepare(`
     SELECT o.*, p.name AS product_name,
       (SELECT status FROM payments WHERE order_id = o.id ORDER BY id DESC LIMIT 1) AS payment_status,
@@ -401,6 +419,25 @@ app.get('/api/reports/daily', requireRole('manager'), (req, res) => {
   const date = req.query.date || new Date().toISOString().slice(0,10);
   res.json(db.prepare("SELECT SUM(litres) litres, SUM(amount) revenue, COUNT(*) transactions FROM sales WHERE date(created_at)=date(?)").get(date));
 });
+app.get('/api/reports/weekly', requireRole('manager'), (req, res) => {
+  const rows = db.prepare(`
+    SELECT date(created_at) AS date,
+      COALESCE(SUM(litres), 0) AS litres,
+      COALESCE(SUM(amount), 0) AS revenue,
+      COUNT(*) AS transactions
+    FROM sales
+    WHERE date(created_at) >= date('now', '-6 days')
+    GROUP BY date(created_at)
+    ORDER BY date(created_at)
+  `).all();
+  const byDate = new Map(rows.map(r => [r.date, r]));
+  const result = [];
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
+    result.push(byDate.get(d) || { date: d, litres: 0, revenue: 0, transactions: 0 });
+  }
+  res.json(result);
+});
 app.get('/api/reports/by-product', requireRole('manager'), (req, res) => res.json(reportQuery()));
 app.get('/api/reports/export.csv', requireRole('manager'), (req, res) => {
   const rows = db.prepare('SELECT s.id, s.created_at, p.name product, s.litres, s.amount, s.payment_method FROM sales s JOIN products p ON p.id=s.product_id ORDER BY s.created_at').all();
@@ -409,6 +446,29 @@ app.get('/api/reports/export.csv', requireRole('manager'), (req, res) => {
 });
 
 app.get('/api/products', (req, res) => res.json(db.prepare('SELECT * FROM products').all()));
+app.post('/api/products', requireRole('manager'), (req, res) => {
+  const name = String(req.body.name || '').trim();
+  const pricePerLitre = Number(req.body.price_per_litre);
+  const stockLitres = Number(req.body.stock_litres ?? 0);
+  const threshold = Number(req.body.low_stock_threshold ?? 100);
+  if (!name || !Number.isFinite(pricePerLitre) || pricePerLitre <= 0 || !Number.isFinite(stockLitres) || stockLitres < 0) {
+    return res.status(400).json({ error: 'Valid name, positive price_per_litre, and non-negative stock_litres are required' });
+  }
+  const result = db.prepare('INSERT INTO products (name, price_per_litre, stock_litres, low_stock_threshold) VALUES (?, ?, ?, ?)')
+    .run(name, pricePerLitre, stockLitres, threshold);
+  setLowStock(Number(result.lastInsertRowid));
+  res.status(201).json(db.prepare('SELECT * FROM products WHERE id = ?').get(result.lastInsertRowid));
+});
+app.post('/api/products/:id/restock', requireRole('manager'), (req, res) => {
+  const productId = Number(req.params.id);
+  const litres = Number(req.body.litres);
+  if (!Number.isFinite(litres) || litres <= 0) return res.status(400).json({ error: 'Positive litres amount is required' });
+  const product = db.prepare('SELECT * FROM products WHERE id = ?').get(productId);
+  if (!product) return res.status(404).json({ error: 'Product not found' });
+  db.prepare('UPDATE products SET stock_litres = stock_litres + ? WHERE id = ?').run(litres, productId);
+  setLowStock(productId);
+  res.json(db.prepare('SELECT * FROM products WHERE id = ?').get(productId));
+});
 
 app.post('/api/auth/register', async (req, res) => {
   const { full_name, phone, email, password, role = 'customer' } = req.body;

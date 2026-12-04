@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useAuth } from './AuthContext.jsx';
 
-const customerHeaders = { 'x-user-id': 'customer-1' };
+const getFallbackHeaders = () => localStorage.getItem('thessben_token') ? {} : { 'x-user-id': 'customer-1' };
 
 export default function CustomerOrders({ api, products }) {
+  const { user } = useAuth();
   const [productId, setProductId] = useState('');
   const [litres, setLitres] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(user?.email || '');
   const [orders, setOrders] = useState([]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -15,8 +17,12 @@ export default function CustomerOrders({ api, products }) {
     [selectedProduct, litres]
   );
 
+  useEffect(() => {
+    if (user?.email && !email) setEmail(user.email);
+  }, [user]);
+
   const loadOrders = async () => {
-    setOrders(await api('/api/orders/mine', { headers: customerHeaders }));
+    setOrders(await api('/api/orders/mine', { headers: getFallbackHeaders() }));
   };
 
   useEffect(() => {
@@ -24,7 +30,7 @@ export default function CustomerOrders({ api, products }) {
     const params = new URLSearchParams(window.location.search);
     const reference = params.get('reference') || params.get('trxref');
     if (params.get('payment') === 'return' && reference) {
-      api(`/api/payments/verify?reference=${encodeURIComponent(reference)}`, { headers: customerHeaders })
+      api(`/api/payments/verify?reference=${encodeURIComponent(reference)}`, { headers: getFallbackHeaders() })
         .then(order => setMessage(`Payment confirmed. Voucher: ${order.voucher_code || 'processing'}`))
         .catch(requestError => setError(requestError.message))
         .finally(() => loadOrders().catch(requestError => setError(requestError.message)));
@@ -38,9 +44,10 @@ export default function CustomerOrders({ api, products }) {
     try {
       const order = await api('/api/orders', {
         method: 'POST',
-        headers: customerHeaders,
+        headers: getFallbackHeaders(),
         body: JSON.stringify({
-          customer_id: 'customer-1',
+          customer_id: user?.id || 'customer-1',
+          customer_phone: user?.phone || null,
           customer_email: email || null,
           product_id: Number(productId),
           litres: Number(litres)
@@ -48,7 +55,7 @@ export default function CustomerOrders({ api, products }) {
       });
       const payment = await api(`/api/orders/${order.id}/pay`, {
         method: 'POST',
-        headers: customerHeaders,
+        headers: getFallbackHeaders(),
         body: JSON.stringify({})
       });
       if (payment.authorization_url) {

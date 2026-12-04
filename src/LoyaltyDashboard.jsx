@@ -2,13 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Bell, Gift, History, Sparkles } from 'lucide-react';
 import './loyalty.css';
 
-const customerHeaders = { 'x-user-id': 'customer-1' };
+const getFallbackHeaders = () => localStorage.getItem('thessben_token') ? {} : { 'x-user-id': 'customer-1' };
 
-export default function LoyaltyDashboard({ api }) {
+export default function LoyaltyDashboard({ api, onBack }) {
   const [wallet, setWallet] = useState(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  const loadWallet = () => api('/api/loyalty/me', { headers: customerHeaders }).then(setWallet).catch(e => setError(e.message));
+  const loadWallet = () => api('/api/loyalty/me', { headers: getFallbackHeaders() }).then(setWallet).catch(e => setError(e.message));
 
   useEffect(() => { loadWallet(); }, []);
 
@@ -16,7 +16,7 @@ export default function LoyaltyDashboard({ api }) {
     setError('');
     setMessage('');
     try {
-      const result = await api('/api/loyalty/redeem', { method: 'POST', headers: customerHeaders, body: JSON.stringify({}) });
+      const result = await api('/api/loyalty/redeem', { method: 'POST', headers: getFallbackHeaders(), body: JSON.stringify({}) });
       setMessage(`GHS ${result.discount_ghs.toFixed(2)} discount unlocked.`);
       await loadWallet();
     } catch (e) {
@@ -30,7 +30,9 @@ export default function LoyaltyDashboard({ api }) {
 
   return <main className="loyalty-page">
     <header className="loyalty-header">
-      <a className="loyalty-back" href="/"><ArrowLeft size={17}/> Station dashboard</a>
+      {onBack
+        ? <button type="button" className="loyalty-back" style={{background:'transparent',border:0,padding:0,cursor:'pointer'}} onClick={onBack}><ArrowLeft size={17}/> Station dashboard</button>
+        : <a className="loyalty-back" href="/"><ArrowLeft size={17}/> Station dashboard</a>}
       <span className="loyalty-kicker">THESSBEN REWARDS</span>
       <h1>Your loyalty wallet</h1>
       <p>Every qualifying purchase brings your next fuel discount closer.</p>
